@@ -110,6 +110,7 @@ endtask
 initial
     begin
     logic [31:0] wrdata [];
+    logic [31:0] expected_batch [4];
     integer ARRSIZE=10;
     
 	$display ("### SIMULATION STARTED ###");
@@ -149,7 +150,19 @@ initial
 	// reading SW
 	udm.rd32(32'h00000004);
 	
-	// sqrt_multicycle test, vectors from designs/rtl/sqrt/sqrt_vectors.py
+	// Writing word 3 launches all four words on adjacent core clocks.
+    wrdata = '{32'd100, 32'd81, 32'd36, 32'hffffffff};
+    expected_batch = '{32'd10, 32'd9, 32'd6, 32'd65535};
+    udm.wrarr32(32'h10000010, wrdata);
+    WAIT(32);
+    for (int i = 0; i < 4; i++) begin
+        udm.rd32(32'h20000010 + 4*i);
+        if (`UDM_BLOCK.bus_rdata_bi !== expected_batch[i])
+            $fatal(1, "wrong pipeline batch result at index %0d", i);
+    end
+    $display("SQRT pipeline batch: 4 checks passed");
+
+    // Existing single-word tests
 	check_sqrt(32'h00000000, 32'h00000000);
 	check_sqrt(32'h00000001, 32'h00000001);
 	check_sqrt(32'h00000002, 32'h00000001);

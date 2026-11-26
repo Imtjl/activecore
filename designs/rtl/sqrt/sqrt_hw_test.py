@@ -8,8 +8,8 @@ sys.path.insert(
 from udm import udm
 from sqrt_vectors import make_vectors
 
-CSR_SQRT_X_ADDR = 0x10000000
-CSR_SQRT_Y_ADDR = 0x20000000
+BATCH_X_BASE = 0x10000010
+BATCH_Y_BASE = 0x20000010
 CSR_SQRT_BUSY_ADDR = 0x20000004
 BAUDRATE = 921600
 
@@ -19,25 +19,29 @@ def connect(port):
     return udm(port, BAUDRATE)
 
 
-def check_sqrt(dev, x, y_exp):
-    dev.wr32(CSR_SQRT_X_ADDR, x)
-    polls = 0
-    while dev.rd32(CSR_SQRT_BUSY_ADDR) != 0:
-        polls += 1
-        if polls == 100:
-            raise TimeoutError("sqrt calculation did not finish")
-    y = dev.rd32(CSR_SQRT_Y_ADDR)
-    ok = y == y_exp
-    print(
-        f"{'OK   ' if ok else 'ERROR'} x: 0x{x:08x}, y: 0x{y:08x}, expected: 0x{y_exp:08x}"
-    )
-    return ok
+def check_batch(dev, vectors):
+    xs = [x for x, _ in vectors]
+    dev.wrarr32(BATCH_X_BASE, xs)
+    for _ in range(100):
+        if dev.rd32(CSR_SQRT_BUSY_ADDR) == 0:
+            break
+    else:
+        raise TimeoutError("sqrt batch did not finish")
+    results = dev.rdarr32(BATCH_Y_BASE, 4)
+    if len(results) != 4:
+        raise IOError("incomplete sqrt batch")
+    errors = 0
+    for (x, expected), y in zip(vectors, results):
+        ok = y == expected
+        errors += not ok
+        print(f"{'OK' if ok else 'ERROR'} x={x:08x} y={y:08x} expected={expected:08x}")
+    return errors
 
 
 def run_tests(dev):
-    vectors = make_vectors()
-    errors = sum(not check_sqrt(dev, x, y) for x, y in vectors)
-    print(f"### SQRT: {len(vectors)} checks, {errors} errors ###")
+    vectors = [(81, 9)] + make_vectors()  # 36 inputs, nine batches
+    errors = sum(check_batch(dev, vectors[i:i+4]) for i in range(0, len(vectors), 4))
+    print(f"### SQRT PIPELINE: {len(vectors)} checks, {errors} errors ###")
     return errors
 
 
@@ -45,8 +49,10 @@ def main():
     if len(sys.argv) != 2:
         sys.exit("usage: python3 sqrt_hw_test.py <port>   (e.g. /dev/ttyUSB1)")
     dev = connect(sys.argv[1])
-    errors = run_tests(dev)
-    dev.disconnect()
+    try:
+        errors = run_tests(dev)
+    finally:
+        dev.disconnect()
     sys.exit(1 if errors else 0)
 
 

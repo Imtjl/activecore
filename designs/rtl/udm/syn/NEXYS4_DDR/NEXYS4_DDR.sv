@@ -130,22 +130,53 @@ ram_dual #(
     , .dat1_o(testmem_p1_rdata) 
 );
 
-logic [31:0] csr_sqrt_x;
-logic [31:0] sqrt_y;
-logic sqrt_start, sqrt_busy;
+// Four consecutive word addresses. Writing the fourth starts the batch.
+localparam BATCH_X_BASE = 32'h1000_0010;
+localparam BATCH_Y_BASE = 32'h2000_0010;
+logic [31:0] inputs_q [0:3], results_q [0:3];
+logic [2:0] send_pos, recv_pos;  // 0..3: word index; 4: finished
+wire sqrt_busy = recv_pos < 4;
+wire write_req = udm_bus.req && udm_bus.ack && udm_bus.we;
+wire batch_write = write_req && udm_bus.addr[31:4] == BATCH_X_BASE[31:4]
+                             && udm_bus.addr[1:0] == 0;
+wire [1:0] word_index = udm_bus.addr[3:2];
+wire result_valid;
+wire [31:0] sqrt_y;
 
-// Writing X starts a calculation. Writes while busy are ignored.
-assign sqrt_start = udm_bus.req && udm_bus.ack && udm_bus.we
-                 && (udm_bus.addr == CSR_SQRT_X_ADDR) && !sqrt_busy;
+always_ff @(posedge clk_gen) begin
+    if (srst) begin
+        send_pos <= 4;
+        recv_pos <= 4;
+        for (int i = 0; i < 4; i++) begin
+            inputs_q[i] <= 0;
+            results_q[i] <= 0;
+        end
+    end else if (sqrt_busy) begin
+        if (send_pos < 4)
+            send_pos <= send_pos + 1'b1;
+        if (result_valid) begin
+            results_q[recv_pos[1:0]] <= sqrt_y;
+            recv_pos <= recv_pos + 1'b1;
+        end
+    end else if (batch_write) begin
+        inputs_q[word_index] <= udm_bus.wdata;
+        if (word_index == 3) begin
+            send_pos <= 0;
+            recv_pos <= 0;
+        end
+    end else if (write_req && udm_bus.addr == CSR_SQRT_X_ADDR) begin
+        // Old X/Y interface runs just the last slot.
+        inputs_q[3] <= udm_bus.wdata;
+        send_pos <= 3;
+        recv_pos <= 3;
+    end
+end
 
 (* keep_hierarchy = "yes" *)
-sqrt_multicycle sqrt_multicycle (
-    .clk_i(clk_gen)
-    , .rst_i(srst)
-    , .start_i(sqrt_start)
-    , .x_bi(udm_bus.wdata)
-    , .busy_o(sqrt_busy)
-    , .y_bo(sqrt_y)
+sqrt_pipeline sqrt_pipeline (
+    .clk_i(clk_gen), .rst_i(srst),
+    .valid_i(send_pos < 4), .x_bi(inputs_q[send_pos[1:0]]),
+    .valid_o(result_valid), .y_bo(sqrt_y)
 );
 
 assign udm_bus.ack = udm_bus.req;   // bus always ready to accept request
@@ -161,7 +192,6 @@ always @(posedge clk_gen)
     if (srst)
         begin
         LED <= 16'hffff;
-        csr_sqrt_x <= 0;
         end
     
     else
@@ -173,7 +203,6 @@ always @(posedge clk_gen)
             if (udm_bus.we)     // writing
                 begin
                 if (udm_bus.addr == CSR_LED_ADDR) LED <= udm_bus.wdata;
-                if (sqrt_start) csr_sqrt_x <= udm_bus.wdata;
                 end
             
             else                // reading
@@ -191,12 +220,17 @@ always @(posedge clk_gen)
                 if (udm_bus.addr == CSR_SQRT_X_ADDR)
                     begin
                     udm_csr_resp <= 1'b1;
-                    udm_csr_rdata <= csr_sqrt_x;
+                    udm_csr_rdata <= inputs_q[3];
                     end
                 if (udm_bus.addr == CSR_SQRT_Y_ADDR)
                     begin
                     udm_csr_resp <= 1'b1;
-                    udm_csr_rdata <= sqrt_y;
+                    udm_csr_rdata <= results_q[3];
+                    end
+                if (udm_bus.addr[31:4] == BATCH_Y_BASE[31:4] && udm_bus.addr[1:0] == 0)
+                    begin
+                    udm_csr_resp <= 1'b1;
+                    udm_csr_rdata <= results_q[word_index];
                     end
                 if (udm_bus.addr == CSR_SQRT_BUSY_ADDR)
                     begin
